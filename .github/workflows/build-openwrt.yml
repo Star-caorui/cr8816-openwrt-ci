@@ -1,0 +1,298 @@
+name: Build CR8816 OpenWrt (Linux 6.18 + NSS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty = cr8816-YYYY.MM.DD)"
+        required: false
+        type: string
+
+concurrency:
+  group: build-cr8816-openwrt
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  TARGET: qualcommax/ipq50xx
+  PAGES_BASE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+
+jobs:
+  build:
+    name: Build xiaomi_cr8816 (64-bit 6.18 + NSS 256m)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag }}
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bzip2 file flex bison g++ gawk gcc gettext git \
+            libncurses-dev libssl-dev make python3-setuptools rsync swig unzip \
+            wget zlib1g-dev zstd
+
+      - name: Checkout CR8816 overlay repo
+        uses: actions/checkout@v4
+
+      - name: Choose release tag
+        id: tag
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [[ -z "$tag" ]]; then
+            base="cr8816-$(date -u +%Y.%m.%d)"
+            tag="$base"; n=2
+            while gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+                  || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; do
+              tag="${base}-${n}"; n=$((n+1))
+            done
+          fi
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          echo "Release tag: $tag"
+
+      - name: Clone kuncy7/openwrt-nss-edma (c3po-tag-8021q)
+        run: |
+          set -euo pipefail
+          git clone -b c3po-tag-8021q https://github.com/kuncy7/openwrt-nss-edma.git openwrt
+          git -C openwrt log -1 --oneline
+
+      - name: Apply CR8816 patches and factory BDFs
+        run: |
+          set -euo pipefail
+          python3 apply-cr8816.py openwrt
+          git -C openwrt status --short
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure apk distfeeds.list for custom kmod repo
+        working-directory: openwrt
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p files/etc/apk/repositories.d
+          {
+            echo "${PAGES_BASE}/${TAG}/packages.adb"
+            for f in base luci packages routing telephony video; do
+              echo "https://downloads.openwrt.org/snapshots/packages/aarch64_cortex-a53/${f}/packages.adb"
+            done
+          } >files/etc/apk/repositories.d/distfeeds.list
+          cat files/etc/apk/repositories.d/distfeeds.list
+
+      - name: Assemble .config
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          # Strip multi-profile directives from common.config so we build a crisp single-board image
+          grep -Ev '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS)=' .github/ci/ipq50xx/common.config > .config
+          cat .github/ci/ipq50xx/kmods-extra.config >> .config
+          cat ../cr8816.config >> .config
+          make defconfig
+          # Verify critical options survived defconfig
+          for req in \
+            CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_xiaomi_cr8816=y \
+            CONFIG_TARGET_ROOTFS_INITRAMFS=y \
+            CONFIG_NSS_MEM_PROFILE_LOW=y \
+            CONFIG_NSS_FIRMWARE_VERSION_12_2=y \
+            CONFIG_PACKAGE_nss-tools-dwmac=y \
+            CONFIG_PACKAGE_kmod-qca-nss-drv-pppoe=y \
+            CONFIG_PACKAGE_MAC80211_NSS_SUPPORT=y \
+            CONFIG_ATH11K_NSS_SUPPORT=y \
+            CONFIG_PACKAGE_ipq-wifi-xiaomi_cr8816=y \
+            CONFIG_PACKAGE_ath11k-firmware-ipq5018-qcn6122=y \
+            CONFIG_PACKAGE_luci=y \
+            CONFIG_PACKAGE_luci-app-nss=y; do
+            grep -qxF "$req" .config || { echo "::error::defconfig dropped $req"; exit 1; }
+          done
+          ./scripts/diffconfig.sh > ../diffconfig-cr8816.txt
+          cat ../diffconfig-cr8816.txt
+
+      - name: Restore dl cache
+        id: dl-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt/dl
+          key: dl-cr8816-none
+          restore-keys: |
+            dl-cr8816-
+
+      - name: Download sources
+        working-directory: openwrt
+        timeout-minutes: 60
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000
+          GIT_HTTP_LOW_SPEED_TIME: 60
+          CURL_OPTIONS: --speed-limit 1000 --speed-time 60
+        run: |
+          set -euo pipefail
+          ok=0
+          for attempt in 1 2 3; do
+            if timeout --kill-after=60 20m make download -j"$(nproc)"; then
+              ok=1
+              break
+            fi
+            echo "::warning::download attempt $attempt failed"
+            find dl -maxdepth 1 -name '*.dl' -printf '::warning::unfinished: %f (%s bytes)\n' || true
+            sleep 5
+          done
+          [[ "$ok" == 1 ]] || { echo "::error::make download failed"; exit 1; }
+
+      - name: Compute dl cache key
+        id: dl-key
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          sum=$(find dl/ -maxdepth 1 -type f ! -name '*.dl' ! -name '*.hash' -printf '%f %s\n' | LC_ALL=C sort | sha256sum | cut -c1-16)
+          echo "key=dl-cr8816-${sum}" >>"$GITHUB_OUTPUT"
+
+      - name: Save dl cache
+        if: steps.dl-key.outputs.key != steps.dl-restore.outputs.cache-matched-key
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt/dl
+          key: ${{ steps.dl-key.outputs.key }}
+
+      - name: Compute ccache key
+        id: ccache
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse HEAD:toolchain)
+          sum=$({ echo "$tree"; grep -E '^CONFIG_(BINUTILS|GCC|LIBC|MUSL)_' .config; gcc --version; as --version; } | sha256sum | cut -c1-16)
+          echo "prefix=ccache-cr8816-${sum}-" >>"$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: openwrt/.ccache
+          key: ${{ steps.ccache.outputs.prefix }}${{ github.run_id }}
+          restore-keys: ${{ steps.ccache.outputs.prefix }}
+
+      - name: Build firmware
+        working-directory: openwrt
+        env:
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 4G
+        run: |
+          set -euo pipefail
+          if ! make -j"$(nproc)"; then
+            make -j1 V=s 2>&1 | tail -300
+            exit 1
+          fi
+          CCACHE_DIR="$PWD/.ccache" staging_dir/host/bin/ccache -s || true
+          df -h / | tail -1
+
+      - name: Index custom packages and verify images
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          out="bin/targets/${TARGET}"
+          for f in bin/packages/*/base/luci-app-nss-*.apk \
+                   bin/packages/*/base/luci-i18n-nss-*.apk \
+                   bin/packages/*/base/wpad-mesh-mbedtls-*.apk; do
+            [ -e "$f" ] && cp "$f" "${out}/packages/"
+          done
+          make package/index
+          ls -lh "${out}"
+          for suf in initramfs-uImage.itb squashfs-factory.ubi squashfs-sysupgrade.bin; do
+            compgen -G "${out}/openwrt-*-xiaomi_cr8816-${suf}" >/dev/null \
+              || { echo "::error::Missing xiaomi_cr8816-${suf}"; exit 1; }
+          done
+          [[ -f "${out}/packages/packages.adb" ]] || { echo "::error::Missing packages.adb"; exit 1; }
+
+          # Collect release outputs
+          mkdir -p ../release_out
+          cp "${out}"/openwrt-*-xiaomi_cr8816-* ../release_out/
+          cp "${out}/config.buildinfo" ../release_out/config-cr8816.buildinfo
+          ./scripts/feeds list -fs > ../release_out/feeds-cr8816.buildinfo
+          cp ../diffconfig-cr8816.txt ../release_out/
+          (cd ../release_out && sha256sum openwrt-* > sha256sums-cr8816.txt)
+          cat ../release_out/sha256sums-cr8816.txt
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cr8816-openwrt-images
+          path: release_out/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload packages repository for gh-pages
+        uses: actions/upload-artifact@v4
+        with:
+          name: cr8816-packages
+          path: openwrt/bin/targets/qualcommax/ipq50xx/packages/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ow_sha=$(git -C openwrt rev-parse --short HEAD)
+          gh release create "$TAG" release_out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --notes "Xiaomi CR8816 (M79 YT9215S, 8-bit ECC, 64-bit Linux 6.18 + NSS 12.2-156 LOW) built from \`kuncy7/openwrt-nss-edma@c3po-tag-8021q\` (\`${ow_sha}\`) + YT9215S 802.1Q tagger + factory BDFs (\`bdwlan.b23\`/\`bdwlan.b60\`)."
+
+  pages:
+    name: Publish kmod repository to gh-pages
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - name: Checkout gh-pages
+        run: |
+          set -euo pipefail
+          git init -q site
+          cd site
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth=1 origin gh-pages 2>/dev/null; then
+            git checkout -q -b gh-pages FETCH_HEAD
+          else
+            git checkout -q --orphan gh-pages
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cr8816-packages
+          path: site/${{ needs.build.outputs.tag }}
+
+      - name: Commit and push gh-pages
+        run: |
+          set -euo pipefail
+          cd site
+          [[ -f "${TAG}/packages.adb" ]] || { echo "::error::packages.adb missing"; exit 1; }
+          touch .nojekyll
+          git checkout -q --orphan gh-pages-new
+          git add -A
+          git -c user.name=github-actions -c user.email=github-actions@github.com \
+            commit -qm "CR8816 kmod repository (${TAG})"
+          git push -q --force origin gh-pages-new:gh-pages

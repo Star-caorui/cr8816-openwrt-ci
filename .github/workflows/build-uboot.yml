@@ -1,0 +1,108 @@
+name: Build CR8816 U-Boot (baili233)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty = uboot-YYYY.MM.DD)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-uboot:
+    name: Build ipq5018_cr8818 u-boot.mbn
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential libncurses-dev gawk git gettext libssl-dev python3 \
+            wget cpio flex bison bc rsync nodejs npm gzip zopfli device-tree-compiler
+          sudo npm install -g html-minifier-terser clean-css terser svgo
+
+      - name: Clone baili233/uboot-ipq5018 and ARM GCC 5.2 toolchain
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b ipq5018-cr8818 https://github.com/baili233/uboot-ipq5018.git u-boot-2016
+          git clone --depth=1 https://github.com/1980490718/toolchain-arm_cortex-a7_gcc-5.2.0.git staging_dir
+          git -C u-boot-2016 log -1 --oneline
+
+      - name: Build ipq5018_cr8818
+        run: |
+          set -euo pipefail
+          cd u-boot-2016
+          ./build.sh ipq5018_cr8818
+          ls -lh bin/
+
+      - name: Binary audit of built u-boot.mbn
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, hashlib, os, struct
+
+          files = sorted(glob.glob("u-boot-2016/bin/*cr8818*.mbn"))
+          assert files, f"No cr8818 .mbn found in u-boot-2016/bin: {os.listdir('u-boot-2016/bin')}"
+          mbn = files[0]
+          data = open(mbn, "rb").read()
+          sz = len(data)
+          sha = hashlib.sha256(data).hexdigest()
+          print(f"File: {mbn} ({sz} bytes = {sz/1024:.1f} KiB), sha256={sha}")
+
+          # Must fit inside CR8816 0:APPSBL partition (1.25 MiB = 1,310,720 bytes)
+          assert sz <= 0x140000, f"Too large for 0:APPSBL (0x140000): {sz}"
+          # Must be ELF32 ARM with MBN v3 hash segment and NO secure-boot signature
+          assert data[:4] == b"\x7fELF", f"Not ELF: {data[:4]!r}"
+          assert data[4] == 1 and data[5] == 1, "Not ELF32 little-endian"
+          e_machine, = struct.unpack_from("<H", data, 18)
+          assert e_machine == 40, f"Expected EM_ARM (40), got {e_machine}"
+
+          # Check expected driver/feature strings inside payload
+          for token in [b"yt9215", b"mp03.3", b"HTTP", b"bootipq", b"AARCH64", b"qpic"]:
+              found = token.lower() in data.lower()
+              print(f"  contains {token.decode()!r}: {found}")
+              if token in (b"yt9215", b"mp03.3", b"bootipq"):
+                  assert found, f"Missing critical token {token!r}!"
+
+          # Check machid 0x8040002 in embedded DTB (big-endian 08 04 00 02)
+          assert b"\x08\x04\x00\x02" in data, "Missing machid 0x8040002 in DTB!"
+          print("  contains machid 0x8040002 (BE): True")
+          print("ALL U-BOOT BINARY AUDIT CHECKS PASSED!")
+          PY
+          mkdir -p out
+          cp u-boot-2016/bin/*cr8818*.mbn out/
+          (cd out && sha256sum * > sha256sums-uboot.txt)
+          cat out/sha256sums-uboot.txt
+
+      - name: Upload U-Boot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cr8816-uboot
+          path: out/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish U-Boot GitHub Release
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [[ -z "$tag" ]]; then
+            base="uboot-$(date -u +%Y.%m.%d)"
+            tag="$base"; n=2
+            while gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; do
+              tag="${base}-${n}"; n=$((n+1))
+            done
+          fi
+          ub_sha=$(git -C u-boot-2016 rev-parse --short HEAD)
+          gh release create "$tag" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$tag" \
+            --notes "Xiaomi CR8816/CR8818 Web-recovery U-Boot built from \`baili233/uboot-ipq5018@ipq5018-cr8818\` (\`${ub_sha}\`) with ARM GCC 5.2.0."

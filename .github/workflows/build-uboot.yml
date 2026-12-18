@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import glob, hashlib, os, struct
+          import glob, gzip, hashlib, os, struct, zlib
 
           files = sorted(glob.glob("u-boot-2016/bin/*cr8818*.mbn"))
           assert files, f"No cr8818 .mbn found in u-boot-2016/bin: {os.listdir('u-boot-2016/bin')}"
@@ -65,16 +65,46 @@ jobs:
           e_machine, = struct.unpack_from("<H", data, 18)
           assert e_machine == 40, f"Expected EM_ARM (40), got {e_machine}"
 
-          # Check expected driver/feature strings inside payload
-          for token in [b"yt9215", b"mp03.3", b"HTTP", b"bootipq", b"AARCH64", b"qpic"]:
+          # Parse ELF32 phdrs and check MBN v3 Hash Segment (flags & 0x02200000 or phdr[1])
+          e_phoff, = struct.unpack_from("<I", data, 28)
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 42)
+          print(f"  ELF32 ARM phdrs: {e_phnum}")
+          for i in range(e_phnum):
+              p_type, p_off, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = struct.unpack_from("<8I", data, e_phoff + i * e_phentsize)
+              print(f"    phdr[{i}]: type={p_type} off={p_off:#x} vaddr={p_vaddr:#x} filesz={p_filesz:#x} flags={p_flags:#x}")
+              if i == 1 and p_filesz >= 40:
+                  # MBN v3 header: image_id, ver, src, dst, img_sz, code_sz, sig_ptr, sig_sz, cert_ptr, cert_sz
+                  hdr = struct.unpack_from("<10I", data, p_off)
+                  print(f"    MBN v3 hash hdr: ver={hdr[1]} img_sz={hdr[4]} code_sz={hdr[5]} sig_sz={hdr[7]} cert_sz={hdr[9]}")
+                  assert hdr[7] == 0 and hdr[9] == 0, f"Unexpected signature/cert in MBN: sig={hdr[7]} cert={hdr[9]}"
+
+          # Check expected driver/feature strings inside uncompressed U-Boot binary
+          for token in [b"yt9215", b"HTTP", b"bootipq", b"qpic"]:
               found = token.lower() in data.lower()
               print(f"  contains {token.decode()!r}: {found}")
-              if token in (b"yt9215", b"mp03.3", b"bootipq"):
-                  assert found, f"Missing critical token {token!r}!"
+              assert found, f"Missing critical token {token!r}!"
 
-          # Check machid 0x8040002 in embedded DTB (big-endian 08 04 00 02)
-          assert b"\x08\x04\x00\x02" in data, "Missing machid 0x8040002 in DTB!"
-          print("  contains machid 0x8040002 (BE): True")
+          # Decompress embedded gzip DTB stream(s) inside u-boot.mbn and audit DTB contents
+          dtb_found = False
+          pos = 0
+          while True:
+              idx = data.find(b"\x1f\x8b\x08", pos)
+              if idx == -1:
+                  break
+              pos = idx + 1
+              try:
+                  dec = zlib.decompress(data[idx:], 16 + zlib.MAX_WBITS)
+              except Exception:
+                  continue
+              if b"\xd0\x0d\xfe\xed" in dec and b"mp03.3" in dec:
+                  dtb_found = True
+                  print(f"  Found embedded compressed DTB at {idx:#x} -> decompressed {len(dec)} bytes")
+                  assert b"config@mp03.3" in dec, "Missing config@mp03.3 in embedded DTB!"
+                  assert b"\x08\x04\x00\x02" in dec, "Missing machid 0x8040002 in embedded DTB!"
+                  assert b"yt9215" in dec.lower(), "Missing yt9215 node in embedded DTB!"
+                  print("  Embedded DTB verified: config@mp03.3 + machid 0x8040002 + yt9215 OK!")
+                  break
+          assert dtb_found, "Failed to locate/decompress embedded ipq5018-cr8818 DTB inside u-boot.mbn!"
           print("ALL U-BOOT BINARY AUDIT CHECKS PASSED!")
           PY
           mkdir -p out

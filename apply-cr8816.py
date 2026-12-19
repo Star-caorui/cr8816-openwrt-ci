@@ -148,8 +148,9 @@ def main() -> None:
     )
     replace_once(
         "target/linux/qualcommax/ipq50xx/base-files/etc/hotplug.d/firmware/11-ath11k-caldata",
-        "\txiaomi,cr8806|\\\n\txiaomi,ra80|\\\n\txiaomi,redmi-ax3000-ubootmod)\n",
-        "\txiaomi,cr8806|\\\n\txiaomi,cr8816|\\\n\txiaomi,ra80|\\\n\txiaomi,redmi-ax3000-ubootmod)\n",
+        "\txiaomi,cr8806|\\\n\txiaomi,ra80|\\\n\txiaomi,redmi-ax3000-ubootmod)\n\t\tcaldata_extract \"0:art\" 0x26800 0x20000\n\t\t;;\n",
+        "\txiaomi,cr8816)\n\t\tcaldata_extract \"0:art\" 0x26800 0x20000\n\t\t# Clear ANTENNACHAIN_AXIS_Z byte (0x03 -> 0x00) for WLAN.HK.2.7 QCN6122 FW\n\t\tcaldata_patch_data \"0000\" 0x45c 0xa\n\t\t;;\n"
+        "\txiaomi,cr8806|\\\n\txiaomi,ra80|\\\n\txiaomi,redmi-ax3000-ubootmod)\n\t\tcaldata_extract \"0:art\" 0x26800 0x20000\n\t\t;;\n",
     )
     replace_once(
         "target/linux/qualcommax/ipq50xx/base-files/etc/uci-defaults/15_cr8806_ecm_gro_list",

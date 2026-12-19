@@ -7,6 +7,11 @@ on:
         description: "Release tag (empty = cr8816-YYYY.MM.DD)"
         required: false
         type: string
+      kmod_only:
+        description: "Fast build: compile kernel + jool NAT64 packages only (skip full image & release)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: build-cr8816-openwrt
@@ -190,6 +195,7 @@ jobs:
           restore-keys: ${{ steps.ccache.outputs.prefix }}
 
       - name: Build firmware
+        if: ${{ !inputs.kmod_only }}
         working-directory: openwrt
         env:
           CCACHE_COMPILERCHECK: content
@@ -203,14 +209,50 @@ jobs:
           CCACHE_DIR="$PWD/.ccache" staging_dir/host/bin/ccache -s || true
           df -h / | tail -1
 
+      - name: Fast build kernel + jool only
+        if: ${{ inputs.kmod_only }}
+        working-directory: openwrt
+        env:
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 4G
+        run: |
+          set -euo pipefail
+          for step in \
+            "tools/install toolchain/install target/linux/compile package/kernel/linux/compile" \
+            "package/libs/toolchain/compile" \
+            "package/libs/argp-standalone/compile package/libs/libnl/compile" \
+            "package/feeds/packages/jool/compile"; do
+            echo "=== Building: $step ==="
+            if ! make -j"$(nproc)" $step; then
+              make -j1 V=s $step 2>&1 | tail -300
+              exit 1
+            fi
+          done
+          mkdir -p ../kmod_out
+          find bin/ -name '*jool*.apk' -exec cp -v {} ../kmod_out/ \;
+          find build_dir/target-*/linux-qualcommax_ipq50xx/jool-*/src/mod/ -name '*.ko' -exec cp -v {} ../kmod_out/ \; 2>/dev/null || true
+          ls -lh ../kmod_out/
+          CCACHE_DIR="$PWD/.ccache" staging_dir/host/bin/ccache -s || true
+
+      - name: Upload fast kmod artifact
+        if: ${{ inputs.kmod_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cr8816-kmod-packages
+          path: kmod_out/
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Index custom packages and verify images
+        if: ${{ !inputs.kmod_only }}
         working-directory: openwrt
         run: |
           set -euo pipefail
           out="bin/targets/${TARGET}"
           for f in bin/packages/*/base/luci-app-nss-*.apk \
                    bin/packages/*/base/luci-i18n-nss-*.apk \
-                   bin/packages/*/base/wpad-mesh-mbedtls-*.apk; do
+                   bin/packages/*/base/wpad-mesh-mbedtls-*.apk \
+                   bin/packages/*/packages/*jool*.apk; do
             [ -e "$f" ] && cp "$f" "${out}/packages/"
           done
           make package/index
@@ -231,6 +273,7 @@ jobs:
           cat ../release_out/sha256sums-cr8816.txt
 
       - name: Upload firmware artifacts
+        if: ${{ !inputs.kmod_only }}
         uses: actions/upload-artifact@v4
         with:
           name: cr8816-openwrt-images
@@ -239,6 +282,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload packages repository for gh-pages
+        if: ${{ !inputs.kmod_only }}
         uses: actions/upload-artifact@v4
         with:
           name: cr8816-packages
@@ -247,6 +291,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
+        if: ${{ !inputs.kmod_only }}
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
@@ -260,6 +305,7 @@ jobs:
   pages:
     name: Publish kmod repository to gh-pages
     needs: [build]
+    if: ${{ !inputs.kmod_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

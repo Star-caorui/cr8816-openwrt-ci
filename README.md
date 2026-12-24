@@ -8,3 +8,5 @@ GitHub Actions builder for **Xiaomi CR8816** (China Unicom M79 Ver.B, Qualcomm I
   - Hardware-verified `ipq5018-cr8816.dts` (`nand-ecc-strength = <8>`, SMEM partitions, single 2.5G `gmac1` conduit, QCN6122 reset GPIO 18, LEDs 24–27, buttons 38/28, UART 20/21)
   - Factory board data (`bdwlan.b23` + `bdwlan.b60`) packaged as `ipq-wifi-xiaomi_cr8816`
   - Built-in LuCI (zh-cn/en), `luci-app-nss`, `luci-app-sqm`, `ppp-mod-pppoe`, and a matching `gh-pages` `apk` kmod repository.
+
+- **CR8806** (`.github/workflows/build-cr8806.yml`): Builds the stock-supported `xiaomi_cr8806` (M79, QCA8337) image from the same tree with no overlay patches, using the package set in `cr8806.config`.
